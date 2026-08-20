@@ -5,7 +5,7 @@
 //! still sees a valid `ui://` URI, unlike other schemes which are prefixed as
 //! `{target}+{scheme}://rest`.
 
-use rmcp::model::{ServerJsonRpcMessage, ServerResult};
+use rmcp::model::{MetaObject, ServerJsonRpcMessage, ServerResult};
 use tracing::debug;
 
 const UI_META_KEY: &str = "ui";
@@ -57,9 +57,6 @@ pub(crate) fn decode_ui_uri(uri: &str) -> Option<(&str, String)> {
 ///
 /// Apply RBAC on the ui resource to avoid advertising it if it would be denied later on
 /// resources/read.
-///
-/// Although the URI is present in other result messages, we only care about tools/list:
-/// https://github.com/modelcontextprotocol/ext-apps/blob/cf87f2a2c2581b2bc45ff4848aac9fa7e106a576/specification/draft/apps.mdx#L2370-L2373
 pub(crate) fn rewrite_tool_list_ui_meta(
 	multiplexing: bool,
 	target: &str,
@@ -70,41 +67,64 @@ pub(crate) fn rewrite_tool_list_ui_meta(
 		&& let ServerResult::ListToolsResult(r) = &mut resp.result
 	{
 		for t in &mut r.tools {
-			let Some(m) = t.meta.as_mut() else { continue };
-			if !m.0.contains_key(UI_META_KEY) && !m.0.contains_key(UI_FLAT_RESOURCE_URI_KEY) {
-				continue;
-			}
-			if let Some(obj) = m.0.get_mut(UI_META_KEY).and_then(|ui| ui.as_object_mut()) {
-				if !validate_and_rewrite_uri_value(
-					obj.get_mut(UI_RESOURCE_URI_KEY),
-					multiplexing,
-					target,
-					&mut *resource_allowed,
-				) {
-					// do not strip the whole `_meta.ui` object, so we preserve the visibility of the tool
-					// e.g. visibility: ["app"] should not go to the model
-					debug!(%target, tool = %t.name, "stripping denied _meta.ui.resourceUri");
-					obj.remove(UI_RESOURCE_URI_KEY);
-				}
-				if obj.is_empty() {
-					m.0.remove(UI_META_KEY);
-				}
-			}
-			if !validate_and_rewrite_uri_value(
-				m.0.get_mut(UI_FLAT_RESOURCE_URI_KEY),
+			rewrite_ui_meta(
+				&mut t.meta,
 				multiplexing,
 				target,
 				&mut *resource_allowed,
-			) {
-				debug!(%target, tool = %t.name, "stripping denied ui/resourceUri");
-				m.0.remove(UI_FLAT_RESOURCE_URI_KEY);
-			}
-			if m.0.is_empty() {
-				t.meta = None;
-			}
+				Some(&t.name),
+			);
 		}
 	}
 	message
+}
+
+/// Rewrite or strip the UI resource URI in one `_meta` object, covering both
+/// `ui.resourceUri` and its deprecated flat form, and dropping the `_meta`
+/// object entirely if stripping leaves it empty.
+///
+/// `tool` is the tool the metadata describes, when the message names one; a
+/// `tools/call` result does not carry the tool name.
+pub(crate) fn rewrite_ui_meta(
+	meta: &mut Option<MetaObject>,
+	multiplexing: bool,
+	target: &str,
+	resource_allowed: &mut impl FnMut(&str) -> bool,
+	tool: Option<&str>,
+) {
+	let Some(m) = meta.as_mut() else { return };
+	if !m.0.contains_key(UI_META_KEY) && !m.0.contains_key(UI_FLAT_RESOURCE_URI_KEY) {
+		return;
+	}
+	let tool = tool.unwrap_or("-");
+	if let Some(obj) = m.0.get_mut(UI_META_KEY).and_then(|ui| ui.as_object_mut()) {
+		if !validate_and_rewrite_uri_value(
+			obj.get_mut(UI_RESOURCE_URI_KEY),
+			multiplexing,
+			target,
+			&mut *resource_allowed,
+		) {
+			// do not strip the whole `_meta.ui` object, so we preserve the visibility of the tool
+			// e.g. visibility: ["app"] should not go to the model
+			debug!(%target, %tool, "stripping denied _meta.ui.resourceUri");
+			obj.remove(UI_RESOURCE_URI_KEY);
+		}
+		if obj.is_empty() {
+			m.0.remove(UI_META_KEY);
+		}
+	}
+	if !validate_and_rewrite_uri_value(
+		m.0.get_mut(UI_FLAT_RESOURCE_URI_KEY),
+		multiplexing,
+		target,
+		&mut *resource_allowed,
+	) {
+		debug!(%target, %tool, "stripping denied ui/resourceUri");
+		m.0.remove(UI_FLAT_RESOURCE_URI_KEY);
+	}
+	if m.0.is_empty() {
+		*meta = None;
+	}
 }
 
 /// validates that the original URI + target is allowed by the RBAC policy,

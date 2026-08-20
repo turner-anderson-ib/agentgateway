@@ -8,6 +8,7 @@ Agentgateway proxies Apps metadata and UI resources:
 * `ui://` URIs keep their scheme, with the target carried in the URI authority (`ui://<target>+<rest>`), so hosts still see valid Apps resources.
 * `_meta.ui.visibility` passes through untouched: per the Apps spec, hiding app-only tools from the model and rejecting app calls to non-app tools are the host's responsibility.
 * UI metadata is only advertised for resources the client is authorized to read.
+* Resource URIs a tool returns in its `tools/call` result are rewritten the same way: `_meta.ui.resourceUri`, embedded resources, and resource links. The Apps draft asks servers to predeclare UI resources in tool metadata instead, but mcp-ui style servers return them per call, and a URI minted per call has no other message to travel in.
 
 This example uses the reference host and Apps-enabled sample servers from the [ext-apps](https://github.com/modelcontextprotocol/ext-apps) repository. The servers are published to npm, so the gateway launches them with `npx`; the host is not published, so clone and run it from the repository.
 

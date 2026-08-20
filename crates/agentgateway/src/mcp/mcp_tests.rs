@@ -452,6 +452,129 @@ async fn apps_rbac_denied_ui_resource_strips_tool_meta() {
 	);
 }
 
+#[tokio::test]
+async fn apps_tool_call_result_ui_uris_multiplexed() {
+	let apps = mock_apps_streamable_http_server().await;
+	let other = mock_streamable_http_server(true).await;
+	let t = multiplex_apps_proxy(&apps, &other, vec![]);
+	let io = t.serve_real_listener(strng::new("bind")).await;
+	let client = mcp_streamable_client_with_ui(io).await;
+
+	// The URI is minted per call, so tools/list never carries it: the call result
+	// is the only chance to move it into the mux namespace.
+	let res = client
+		.call_tool(rmcp::model::CallToolRequestParams::new("a_open_form"))
+		.await
+		.unwrap();
+	let expected = "ui://a+apps-mock/form/session-1";
+	let ui = res
+		.meta
+		.as_ref()
+		.and_then(|m| m.0.get("ui"))
+		.expect("call result should keep _meta.ui");
+	assert_eq!(
+		ui.get("resourceUri").and_then(|v| v.as_str()),
+		Some(expected)
+	);
+	assert_eq!(
+		res
+			.meta
+			.as_ref()
+			.and_then(|m| m.0.get("ui/resourceUri"))
+			.and_then(|v| v.as_str()),
+		Some(expected),
+		"the deprecated flat key is rewritten in tandem"
+	);
+	let link = res
+		.content
+		.iter()
+		.find_map(|c| match c {
+			rmcp::model::ContentBlock::ResourceLink(r) => Some(r),
+			_ => None,
+		})
+		.expect("call result should keep its resource link");
+	assert_eq!(link.uri, expected, "resource links are namespaced too");
+	assert_eq!(&res.content[0].as_text().unwrap().text, "form ready");
+
+	// ...and what the client was handed routes back through the mux.
+	let read = client
+		.read_resource(rmcp::model::ReadResourceRequestParams::new(expected))
+		.await
+		.unwrap();
+	let rmcp::model::ResourceContents::TextResourceContents { text, uri, .. } = &read.contents[0]
+	else {
+		panic!("expected text contents, got {:?}", read.contents);
+	};
+	assert_eq!(text, appsmockserver::FORM_HTML);
+	assert_eq!(uri, expected);
+}
+
+#[tokio::test]
+async fn apps_rbac_denied_tool_call_resource_is_stripped() {
+	let apps = mock_apps_streamable_http_server().await;
+	let other = mock_streamable_http_server(true).await;
+	let deny_form = McpAuthorization::new(RuleSet::new(PolicySet::new(
+		vec![],
+		vec![Arc::new(
+			cel::Expression::new_strict(r#"mcp.resource.name == "ui://apps-mock/form/session-1""#)
+				.unwrap(),
+		)],
+		vec![],
+	)));
+	let t = multiplex_apps_proxy(
+		&apps,
+		&other,
+		vec![BackendTrafficPolicy::McpAuthorization(deny_form)],
+	);
+	let io = t.serve_real_listener(strng::new("bind")).await;
+	let client = mcp_streamable_client_with_ui(io).await;
+
+	let res = client
+		.call_tool(rmcp::model::CallToolRequestParams::new("a_open_form"))
+		.await
+		.unwrap();
+	let ui = res
+		.meta
+		.as_ref()
+		.and_then(|m| m.0.get("ui"))
+		.expect("denial strips the resourceUri, not the whole _meta.ui");
+	assert!(
+		ui.get("resourceUri").is_none(),
+		"denied UI resource must be stripped from the call result"
+	);
+	assert_eq!(
+		ui.get("visibility"),
+		Some(&serde_json::json!(["model", "app"])),
+		"visibility must survive the strip; dropping it would widen the tool's exposure"
+	);
+	assert!(
+		res
+			.meta
+			.as_ref()
+			.and_then(|m| m.0.get("ui/resourceUri"))
+			.is_none()
+	);
+	assert!(
+		!res
+			.content
+			.iter()
+			.any(|c| matches!(c, rmcp::model::ContentBlock::ResourceLink(_))),
+		"denied resource links must be dropped from the call result"
+	);
+	// The call already ran upstream, so the rest of its result still reaches the
+	// client rather than being turned into an error.
+	assert_eq!(&res.content[0].as_text().unwrap().text, "form ready");
+	assert!(
+		client
+			.read_resource(rmcp::model::ReadResourceRequestParams::new(
+				"ui://a+apps-mock/form/session-1",
+			))
+			.await
+			.is_err(),
+		"the denied resource stays unreadable"
+	);
+}
+
 fn never_prefix_proxy(servers: Vec<(&str, SocketAddr, bool)>, stateful: bool) -> TestBind {
 	setup_proxy_test("{}")
 		.unwrap()
@@ -4477,6 +4600,10 @@ mod appsmockserver {
 
 	pub const DASHBOARD_URI: &str = "ui://apps-mock/dashboard.html";
 	pub const DASHBOARD_HTML: &str = "<html>dashboard</html>";
+	// A UI resource minted per call: this URI cannot be predeclared in tools/list,
+	// so the tools/call result is the only message that ever carries it.
+	pub const FORM_URI: &str = "ui://apps-mock/form/session-1";
+	pub const FORM_HTML: &str = "<html>form</html>";
 	pub const UI_MIME_TYPE: &str = "text/html;profile=mcp-app";
 
 	fn meta(v: serde_json::Value) -> MetaObject {
@@ -4542,7 +4669,14 @@ mod appsmockserver {
 				"ui/resourceUri": DASHBOARD_URI
 			})));
 			let plain = Tool::new("plain", "No UI", schema());
-			Ok(ListToolsResult::with_all_items(vec![show_dashboard, plain]))
+			// No `_meta.ui` here on purpose: this tool names its UI resource in the
+			// result, mcp-ui style, because the URI is per call.
+			let open_form = Tool::new("open_form", "Open a per-session form", schema());
+			Ok(ListToolsResult::with_all_items(vec![
+				show_dashboard,
+				plain,
+				open_form,
+			]))
 		}
 
 		async fn call_tool(
@@ -4555,6 +4689,19 @@ mod appsmockserver {
 					Ok(CallToolResult::success(vec![ContentBlock::text("dashboard data")]).into())
 				},
 				"plain" => Ok(CallToolResult::success(vec![ContentBlock::text("ok")]).into()),
+				"open_form" => {
+					let mut result = CallToolResult::success(vec![
+						ContentBlock::text("form ready"),
+						ContentBlock::ResourceLink(
+							Resource::new(FORM_URI, "form").with_mime_type(UI_MIME_TYPE),
+						),
+					]);
+					result.meta = Some(meta(json!({
+						"ui": {"resourceUri": FORM_URI, "visibility": ["model", "app"]},
+						"ui/resourceUri": FORM_URI
+					})));
+					Ok(result.into())
+				},
 				_ => Err(McpError::invalid_params("unknown tool", None)),
 			}
 		}
@@ -4592,6 +4739,12 @@ mod appsmockserver {
 							.with_meta(meta(json!({
 								"ui": {"csp": {"connectDomains": ["https://api.example.com"]}}
 							}))),
+					])
+					.into(),
+				),
+				FORM_URI => Ok(
+					ReadResourceResult::new(vec![
+						ResourceContents::text(FORM_HTML, uri).with_mime_type(UI_MIME_TYPE),
 					])
 					.into(),
 				),

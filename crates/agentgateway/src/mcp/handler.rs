@@ -11,11 +11,12 @@ use http::request::Parts;
 use itertools::Itertools;
 use rmcp::ErrorData;
 use rmcp::model::{
-	CacheScope, ClientJsonRpcMessage, ClientNotification, ClientRequest, ConstString, DiscoverResult,
-	ExtensionCapabilities, Implementation, JsonRpcNotification, JsonRpcRequest, ListPromptsResult,
-	ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
-	ProtocolVersion, RequestId, ResultType, ServerCapabilities, ServerInfo, ServerJsonRpcMessage,
-	ServerNotification, ServerRequest, ServerResult, SubscriptionFilter,
+	CacheScope, ClientJsonRpcMessage, ClientNotification, ClientRequest, ConstString, ContentBlock,
+	DiscoverResult, ExtensionCapabilities, Implementation, JsonRpcNotification, JsonRpcRequest,
+	ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult, ListToolsResult,
+	PaginatedRequestParams, ProtocolVersion, RequestId, ResourceContents, ResultType,
+	ServerCapabilities, ServerInfo, ServerJsonRpcMessage, ServerNotification, ServerRequest,
+	ServerResult, SubscriptionFilter,
 };
 use tracing::{debug, info, warn};
 
@@ -158,16 +159,75 @@ pub(super) fn rewrite_resource_messages(
 		&& let ServerResult::ReadResourceResult(read) = &mut resp.result
 	{
 		for content in &mut read.contents {
-			match content {
-				rmcp::model::ResourceContents::TextResourceContents { uri, .. }
-				| rmcp::model::ResourceContents::BlobResourceContents { uri, .. } => {
-					*uri = resource_uri(default_target_name, target, uri);
-				},
-				_ => {},
+			if let Some(uri) = resource_contents_uri_mut(content) {
+				*uri = resource_uri(default_target_name, target, uri);
 			}
 		}
 	}
 	message
+}
+
+/// Namespace the resource URIs a tool hands back in its own result: the Apps
+/// `_meta.ui.resourceUri` (and its deprecated flat form), plus embedded
+/// resources and resource links in the content blocks.
+///
+/// The Apps draft deferred returning UI resources from tool results in favor of
+/// predeclaring them in tool metadata, so a strictly conformant Apps server has
+/// nothing here to rewrite:
+/// https://github.com/modelcontextprotocol/ext-apps/blob/cf87f2a2c2581b2bc45ff4848aac9fa7e106a576/specification/draft/apps.mdx#L2370-L2373
+/// mcp-ui style servers return them anyway, and a URI minted per call cannot be
+/// predeclared at all. Left alone, those URIs reach the client in their upstream
+/// form, which no longer routes back through a multiplexed gateway.
+///
+/// RBAC is applied per URI as it is for `resources/list`. A denied URI is
+/// stripped rather than failed: the upstream call already ran, so its result,
+/// and any side effect it reports, should still reach the client.
+fn rewrite_tool_call_result(
+	default_target_name: Option<&String>,
+	target: &str,
+	resource_allowed: &mut impl FnMut(&str) -> bool,
+	mut message: ServerJsonRpcMessage,
+) -> ServerJsonRpcMessage {
+	if let ServerJsonRpcMessage::Response(resp) = &mut message
+		&& let ServerResult::CallToolResult(result) = &mut resp.result
+	{
+		apps::rewrite_ui_meta(
+			&mut result.meta,
+			default_target_name.is_none(),
+			target,
+			&mut *resource_allowed,
+			None,
+		);
+		result.content.retain_mut(|block| {
+			let Some(uri) = content_block_uri_mut(block) else {
+				return true;
+			};
+			if !resource_allowed(uri) {
+				debug!(%target, %uri, "dropping denied resource from tools/call result");
+				return false;
+			}
+			*uri = resource_uri(default_target_name, target, uri);
+			true
+		});
+	}
+	message
+}
+
+/// The resource URI a content block carries, for the variants that name one.
+fn content_block_uri_mut(block: &mut ContentBlock) -> Option<&mut String> {
+	match block {
+		ContentBlock::Resource(embedded) => resource_contents_uri_mut(&mut embedded.resource),
+		ContentBlock::ResourceLink(resource) => Some(&mut resource.uri),
+		_ => None,
+	}
+}
+
+fn resource_contents_uri_mut(contents: &mut ResourceContents) -> Option<&mut String> {
+	match contents {
+		ResourceContents::TextResourceContents { uri, .. }
+		| ResourceContents::BlobResourceContents { uri, .. } => Some(uri),
+		_ => None,
+	}
 }
 
 // Namespaces a task id as `<target>+<task id>`, mirroring `resource_uri`.
@@ -345,15 +405,21 @@ impl Relay {
 			let message = rewrite_task_messages(default_target_name.as_ref(), &target, message);
 
 			let mut resource_allowed = |uri: &str| {
-				// rewrite_tool_list_ui_meta extracts app URIs from tool metadata, apply RBAC against
-				// these UI resources
+				// the rewriters below extract resource URIs out of tool metadata and tool
+				// results; apply RBAC against those resources
 				policies.validate(
 					&rbac::ResourceType::Resource(rbac::ResourceId::new(target.clone(), uri.to_string())),
 					&cel,
 				)
 			};
-			apps::rewrite_tool_list_ui_meta(
+			let message = apps::rewrite_tool_list_ui_meta(
 				default_target_name.is_none(),
+				&target,
+				&mut resource_allowed,
+				message,
+			);
+			rewrite_tool_call_result(
+				default_target_name.as_ref(),
 				&target,
 				&mut resource_allowed,
 				message,
@@ -2055,7 +2121,9 @@ fn restore_client_response_id(
 #[cfg(test)]
 mod tests {
 	use futures_util::{StreamExt, stream};
-	use rmcp::model::{CallToolResult, ListResourcesResult, ListToolsResult};
+	use rmcp::model::{
+		CallToolResult, EmbeddedResource, ListResourcesResult, ListToolsResult, MetaObject, Resource,
+	};
 	use serde_json::json;
 
 	use super::*;
@@ -2096,6 +2164,80 @@ mod tests {
 			resource_uri(None, "svc", "ui://weather/dashboard.html"),
 			"ui://svc+weather/dashboard.html"
 		);
+	}
+
+	/// A `tools/call` result carrying the same URI everywhere a tool can name one:
+	/// Apps `_meta` (both key forms), a resource link, and an embedded resource.
+	fn tool_call_message(uri: &str) -> ServerJsonRpcMessage {
+		let mut result = CallToolResult::success(vec![
+			ContentBlock::text("form ready"),
+			ContentBlock::ResourceLink(Resource::new(uri, "form")),
+			ContentBlock::Resource(EmbeddedResource::new(ResourceContents::text(
+				"<html/>", uri,
+			))),
+		]);
+		result.meta = Some(MetaObject(
+			json!({
+				"ui": {"resourceUri": uri, "visibility": ["model", "app"]},
+				"ui/resourceUri": uri,
+			})
+			.as_object()
+			.cloned()
+			.unwrap(),
+		));
+		ServerJsonRpcMessage::response(ServerResult::CallToolResult(result), RequestId::Number(1))
+	}
+
+	#[test]
+	fn tool_call_result_multiplexes_per_call_resource_uris() {
+		let dynamic = "ui://app/form/session-1";
+		let mut allow_all = |_: &str| true;
+
+		let out = rewrite_tool_call_result(None, "svc", &mut allow_all, tool_call_message(dynamic));
+		let v = serde_json::to_value(out).unwrap();
+		let expected = "ui://svc+app/form/session-1";
+		assert_eq!(v["result"]["_meta"]["ui"]["resourceUri"], expected);
+		assert_eq!(v["result"]["_meta"]["ui/resourceUri"], expected);
+		assert_eq!(v["result"]["content"][1]["uri"], expected);
+		assert_eq!(v["result"]["content"][2]["resource"]["uri"], expected);
+		// non-resource content is untouched
+		assert_eq!(v["result"]["content"][0]["text"], "form ready");
+
+		// A single target needs no namespacing, so URIs pass through as-is.
+		let single = Some("only".to_string());
+		let out = rewrite_tool_call_result(
+			single.as_ref(),
+			"svc",
+			&mut allow_all,
+			tool_call_message(dynamic),
+		);
+		let v = serde_json::to_value(out).unwrap();
+		assert_eq!(v["result"]["_meta"]["ui"]["resourceUri"], dynamic);
+		assert_eq!(v["result"]["content"][1]["uri"], dynamic);
+	}
+
+	#[test]
+	fn tool_call_result_strips_denied_resources() {
+		let mut deny_all = |_: &str| false;
+		let out = rewrite_tool_call_result(
+			None,
+			"svc",
+			&mut deny_all,
+			tool_call_message("ui://app/form/session-1"),
+		);
+		let v = serde_json::to_value(out).unwrap();
+		// Same shape as tools/list: the URI goes, the rest of `_meta.ui` stays, so
+		// visibility is not silently widened.
+		assert!(v["result"]["_meta"]["ui"].get("resourceUri").is_none());
+		assert_eq!(
+			v["result"]["_meta"]["ui"]["visibility"],
+			json!(["model", "app"])
+		);
+		assert!(v["result"]["_meta"].get("ui/resourceUri").is_none());
+		// The call already ran upstream, so its content survives minus the denied
+		// resources.
+		assert_eq!(v["result"]["content"].as_array().unwrap().len(), 1);
+		assert_eq!(v["result"]["content"][0]["text"], "form ready");
 	}
 
 	#[test]
